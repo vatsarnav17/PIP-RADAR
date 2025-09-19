@@ -1,0 +1,65 @@
+from scapy.all import rdpcap
+import pandas as pd
+
+def parse_packet(payload):
+    if len(payload) < 24:
+        return None
+
+    # Check for valid header
+    if payload[0:4] != b'\x01\x02\xaa\xbb':
+        return None
+
+    try:
+        number_of_targets = payload[9]
+        if number_of_targets != 1:
+            return None
+
+        return {
+            "acp": int.from_bytes(payload[6:8], 'big'),
+            "range": int.from_bytes(payload[10:14], 'big'),
+            "code": oct(int.from_bytes(payload[14:16], 'big'))[2:],  # Octal string
+            "sigma": int.from_bytes(payload[18:20], 'big'),
+            "delta": int.from_bytes(payload[20:22], 'big', signed=True),
+            "sign": 0 if int.from_bytes(payload[22:24], 'big') == 0 else 1
+        }
+
+    except Exception as e:
+        print("Parse error:", e)
+        return None
+
+def process_pcap(file_path):
+    packets = rdpcap(file_path)
+    rows = []
+    prev_acp = None
+    scan_no = 1
+
+    for pkt in packets:
+        if pkt.haslayer("Raw"):
+            payload = bytes(pkt["Raw"].load)
+            data = parse_packet(payload)
+            if data:
+                if prev_acp is not None and data["acp"] < prev_acp:
+                    scan_no += 1
+                prev_acp = data["acp"]
+                data["scan_no"] = scan_no
+                rows.append(data)
+
+    return rows
+
+def write_to_excel(rows, output_path):
+    df = pd.DataFrame(rows)
+
+    if df.empty:
+        print("No valid data found.")
+        return
+
+    
+    df = df[["scan_no", "code", "range", "sigma", "delta", "acp", "sign"]]
+    df.to_excel(output_path, index=False)
+    print(f"✅ Excel file saved to: {output_path}")
+
+pcap_path = "/content/drive/MyDrive/Minor-2/raw_record_for_code_match_fpgaOnly.pcap"
+excel_path = "/content/drive/MyDrive/Minor-2/radar_raw_order_output.xlsx"
+
+rows = process_pcap(pcap_path)
+write_to_excel(rows, excel_path)

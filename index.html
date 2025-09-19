@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge">
+  <meta name="viewport" content="width=800, initial-scale=1.0">
+  <title>RADAR Electron App</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body style="margin:0;padding:0;box-sizing:border-box;">
+  <div style="display:flex;flex-direction:row;height:100vh;width:100vw;">
+    <div id="ppi-visualiser-container" style="flex:7;display:flex;align-items:center;justify-content:center;background:#f5f6fa;height:100vh;">
+      <div id="ppi-visualiser" style="display:flex;justify-content:center;align-items:center;width:100%;height:100%;">
+        <svg id="ppi-svg" width="70%" height="70%" viewBox="0 0 400 400" preserveAspectRatio="xMidYMid meet">
+          <!-- Y axis (vertical, true north) -->
+          <line x1="200" y1="10" x2="200" y2="390" stroke="#d3d3d3" stroke-width="2" />
+          <text x="205" y="20" font-size="14" fill="#636e72">0°</text> <!-- Top (True North) -->
+          <text x="205" y="390" font-size="14" fill="#636e72">180°</text> <!-- Bottom -->
+          <!-- X axis (horizontal) -->
+          <line x1="10" y1="200" x2="390" y2="200" stroke="#d3d3d3" stroke-width="2" />
+          <text x="390" y="195" font-size="14" fill="#636e72">90°</text> <!-- Right -->
+          <text x="10" y="195" font-size="14" fill="#636e72">270°</text> <!-- Left -->
+          <!-- 45° bisector (top-right to bottom-left) -->
+          <line x1="35" y1="35" x2="365" y2="365" stroke="#d3d3d3" stroke-width="2" />
+          <text x="360" y="35" font-size="14" fill="#636e72">45°</text> <!-- Top-right -->
+          <text x="35" y="360" font-size="14" fill="#636e72">225°</text> <!-- Bottom-left -->
+          <!-- 135° bisector (top-left to bottom-right) -->
+          <line x1="35" y1="365" x2="365" y2="35" stroke="#d3d3d3" stroke-width="2" />
+          <text x="35" y="35" font-size="14" fill="#636e72">315°</text> <!-- Top-left -->
+          <text x="360" y="365" font-size="14" fill="#636e72">135°</text> <!-- Bottom-right -->
+          <!-- Concentric circles (drawn after lines to appear above) -->
+          <circle cx="200" cy="200" r="50" stroke="#636e72" stroke-width="2" fill="none" />
+          <circle cx="200" cy="200" r="100" stroke="#636e72" stroke-width="2" fill="none" />
+          <circle cx="200" cy="200" r="150" stroke="#636e72" stroke-width="2" fill="none" />
+          <circle cx="200" cy="200" r="190" stroke="#636e72" stroke-width="2" fill="none" />
+        </svg>
+      </div>
+    </div>
+    <div id="controls" style="flex:3;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;background:#fff;box-shadow:-2px 0 8px #eee;">
+      <input type="file" id="fileInput" accept=".csv" style="margin-bottom:16px;" />
+      <label for="fileInput" style="display:block;margin-bottom:16px;">Upload CSV file</label>
+      <button id="plotBtn" style="margin-bottom:8px;width:120px;" disabled>Plot Data</button>
+      <button id="resumeBtn" style="margin-bottom:8px;width:120px;" disabled>Resume</button>
+      <button id="stopBtn" style="margin-bottom:24px;width:120px;" disabled>Stop</button>
+      <div id="progressContainer" style="width: 80%; height: 18px; background: #eee; border-radius: 8px; margin: 16px 0 0 0; display: none;">
+        <div id="progressBar" style="height: 100%; width: 0; background: #00b894; border-radius: 8px;"></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    let csvPoints = [];
+    let plotPaused = false;
+    let plotStopped = false;
+    let plotIndex = 0;
+    let plotPoints = [];
+    let plotTimeout = null;
+
+    document.getElementById('fileInput').addEventListener('change', function(event) {
+      const file = event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = function(e) {
+        csvPoints = [];
+        const text = e.target.result;
+        const lines = text.split(/\r?\n/).filter(Boolean);
+        if (lines.length < 2) return;
+        const headers = lines[0].split(',');
+        for (let i = 1; i < lines.length; i++) {
+          const row = lines[i].split(',');
+          let obj = {};
+          headers.forEach((h, idx) => obj[h.trim()] = row[idx] ? row[idx].trim() : '');
+          obj.range = parseFloat(obj.range);
+          obj.azimuth = parseFloat(obj.azimuth);
+          obj.sign = parseInt(obj.sign);
+          if (obj.shift_azimuth !== undefined && obj.shift_azimuth !== '') obj.shift_azimuth = parseFloat(obj.shift_azimuth);
+          csvPoints.push(obj);
+        }
+        document.getElementById('plotBtn').disabled = false;
+        document.getElementById('resumeBtn').disabled = true;
+        document.getElementById('stopBtn').disabled = true;
+      };
+      reader.readAsText(file);
+    });
+
+    function plotDataPoints() {
+      let points = plotPoints;
+      const svg = document.querySelector('#ppi-visualiser svg');
+      const progressContainer = document.getElementById('progressContainer');
+      const progressBar = document.getElementById('progressBar');
+      function plotNext() {
+        if (plotPaused) {
+          document.getElementById('resumeBtn').disabled = false;
+          document.getElementById('stopBtn').disabled = true;
+          return;
+        }
+        if (plotIndex >= points.length) {
+          progressBar.style.width = '100%';
+          setTimeout(() => { progressContainer.style.display = 'none'; }, 500);
+          document.getElementById('resumeBtn').disabled = true;
+          document.getElementById('stopBtn').disabled = true;
+          return;
+        }
+        const pt = points[plotIndex];
+        // Clamp range to [0, 5400] so points don't go outside
+        const clampedRange = Math.max(0, Math.min(5400, pt.range));
+        const r = (clampedRange / 5400) * 190;
+        const theta = (pt.azimuth - 0) * Math.PI / 180;
+        const cx = 200 + r * Math.sin(theta);
+        const cy = 200 - r * Math.cos(theta);
+        const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        circle.setAttribute('cx', cx);
+        circle.setAttribute('cy', cy);
+        circle.setAttribute('r', 0.8); // Smaller points
+        circle.setAttribute('fill', pt.sign === 1 ? '#00b894' : '#d63031');
+        circle.setAttribute('class', 'ppi-point');
+        circle.setAttribute('data-code', pt.code || '');
+        circle.addEventListener('mouseenter', function(e) {
+          let tooltip = document.getElementById('ppi-tooltip');
+          if (!tooltip) {
+            tooltip = document.createElement('div');
+            tooltip.id = 'ppi-tooltip';
+            tooltip.style.position = 'fixed';
+            tooltip.style.background = '#222';
+            tooltip.style.color = '#fff';
+            tooltip.style.padding = '2px 8px';
+            tooltip.style.borderRadius = '4px';
+            tooltip.style.fontSize = '13px';
+            tooltip.style.pointerEvents = 'none';
+            tooltip.style.zIndex = 1000;
+            document.body.appendChild(tooltip);
+          }
+          tooltip.textContent = 'Code: ' + (pt.code || '') + ' | Sign: ' + (pt.sign !== undefined ? pt.sign : '');
+          tooltip.style.display = 'block';
+        });
+        circle.addEventListener('mousemove', function(e) {
+          let tooltip = document.getElementById('ppi-tooltip');
+          if (tooltip) {
+            tooltip.style.left = (e.clientX + 10) + 'px';
+            tooltip.style.top = (e.clientY + 10) + 'px';
+          }
+        });
+        circle.addEventListener('mouseleave', function() {
+          let tooltip = document.getElementById('ppi-tooltip');
+          if (tooltip) tooltip.style.display = 'none';
+        });
+        svg.appendChild(circle);
+        
+        plotIndex++;
+        progressBar.style.width = ((plotIndex / points.length) * 100) + '%';
+        plotTimeout = setTimeout(plotNext, 2);
+      }
+      plotNext();
+    }
+
+    document.getElementById('plotBtn').addEventListener('click', function() {
+      plotPoints = csvPoints;
+      plotIndex = 0;
+      plotPaused = false;
+      plotStopped = false;
+      const svg = document.querySelector('#ppi-visualiser svg');
+      svg.querySelectorAll('.ppi-point').forEach(el => el.remove());
+      svg.querySelectorAll('.ppi-most-accurate').forEach(el => el.remove());
+      const progressContainer = document.getElementById('progressContainer');
+      const progressBar = document.getElementById('progressBar');
+      progressContainer.style.display = 'block';
+      progressBar.style.width = '0';
+      document.getElementById('resumeBtn').disabled = true;
+      document.getElementById('stopBtn').disabled = false;
+      plotDataPoints();
+    });
+
+    document.getElementById('resumeBtn').addEventListener('click', function() {
+      if (plotPaused) {
+        plotPaused = false;
+        plotStopped = false;
+        document.getElementById('resumeBtn').disabled = true;
+        document.getElementById('stopBtn').disabled = false;
+        plotDataPoints();
+      }
+    });
+
+    document.getElementById('stopBtn').addEventListener('click', function() {
+      if (!plotPaused && !plotStopped) {
+        plotPaused = true;
+        clearTimeout(plotTimeout);
+        document.getElementById('resumeBtn').disabled = false;
+        document.getElementById('stopBtn').disabled = true;
+      }
+    });
+
+    document.getElementById('plotBtn').disabled = true;
+    document.getElementById('resumeBtn').disabled = true;
+    document.getElementById('stopBtn').disabled = true;
+    // --- PPI ZOOM & PAN ---
+    (function() {
+      const svg = document.getElementById('ppi-svg');
+      let isPanning = false;
+      let startX = 0, startY = 0;
+      let viewBox = [0, 0, 400, 400]; 
+      let lastViewBox = [0, 0, 400, 400];
+      let zoomLevel = 1;
+      svg.setAttribute('viewBox', viewBox.join(' '));
+
+      function updatePointSizes() {
+        // Keep points visually 1px regardless of zoom
+        const scale = 400 / viewBox[2];
+        svg.querySelectorAll('.ppi-point').forEach(c => {
+          c.setAttribute('r', 0.8 / scale);
+        });
+        svg.querySelectorAll('.ppi-most-accurate').forEach(c => {
+          c.setAttribute('r', 1.1 / scale);
+        });
+      }
+
+      svg.addEventListener('mousedown', function(e) {
+        isPanning = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        lastViewBox = viewBox.slice();
+        svg.style.cursor = 'grabbing';
+      });
+      window.addEventListener('mousemove', function(e) {
+        if (!isPanning) return;
+        const dx = (e.clientX - startX) * (viewBox[2] / svg.clientWidth);
+        const dy = (e.clientY - startY) * (viewBox[3] / svg.clientHeight);
+        viewBox[0] = lastViewBox[0] - dx;
+        viewBox[1] = lastViewBox[1] - dy;
+        svg.setAttribute('viewBox', viewBox.join(' '));
+        updatePointSizes();
+      });
+      window.addEventListener('mouseup', function() {
+        isPanning = false;
+        svg.style.cursor = 'default';
+      });
+      svg.addEventListener('wheel', function(e) {
+        e.preventDefault();
+        const scale = e.deltaY < 0 ? 0.9 : 1.1;
+        zoomLevel *= scale;
+        zoomLevel = Math.max(0.2, Math.min(zoomLevel, 10));
+        // Zoom to mouse position
+        const rect = svg.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const wx = viewBox[0] + (mx / svg.clientWidth) * viewBox[2];
+        const wy = viewBox[1] + (my / svg.clientHeight) * viewBox[3];
+        viewBox[2] *= scale;
+        viewBox[3] *= scale;
+        viewBox[0] = wx - (mx / svg.clientWidth) * viewBox[2];
+        viewBox[1] = wy - (my / svg.clientHeight) * viewBox[3];
+        svg.setAttribute('viewBox', viewBox.join(' '));
+        updatePointSizes();
+      }, { passive: false });
+      // Double click to reset
+      svg.addEventListener('dblclick', function() {
+        viewBox = [0, 0, 400, 400];
+        zoomLevel = 1;
+        svg.setAttribute('viewBox', viewBox.join(' '));
+        updatePointSizes();
+      });
+      // Also update point sizes after plotting
+      setTimeout(updatePointSizes, 100);
+    })();
+  </script>
+</body>
+</html>
+<!-- All ML-related functions and logic have been removed. Only custom sign-change logic and visualization remain. -->
